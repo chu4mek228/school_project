@@ -1,0 +1,232 @@
+import music21
+from music21 import converter, note, chord, stream, instrument
+import glob
+import numpy as np
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import LSTM, Dropout, Dense
+from tensorflow.keras.utils import to_categorical
+import random
+import os
+
+def prepare_sequences(notes):
+
+    sequence_length = 50 
+    network_input = []
+    network_output = []
+
+
+    pitchnames = sorted(set(notes))
+    n_vocab = len(pitchnames) 
+    note_to_int = {note: number for number, note in enumerate(pitchnames)}
+    int_to_note = {number: note for number, note in enumerate(pitchnames)}
+
+    for i in range(len(notes) - sequence_length):
+
+        sequence_in = notes[i:i + sequence_length]
+
+        sequence_out = notes[i + sequence_length]
+
+
+        network_input.append([note_to_int[n] for n in sequence_in])
+
+        network_output.append(note_to_int[sequence_out])
+
+    n_patterns = len(network_input)
+
+
+    network_input = np.reshape(network_input, (n_patterns, sequence_length, 1))
+    network_input = network_input / float(n_vocab)
+
+    network_output = to_categorical(network_output, num_classes=n_vocab)
+
+    return (network_input, network_output, pitchnames, note_to_int, int_to_note, n_vocab)
+
+def create_network(network_input, n_vocab):
+
+    model = Sequential()
+    model.add(LSTM(
+        256,
+        input_shape=(network_input.shape[1], network_input.shape[2]),
+
+    ))
+    model.add(Dropout(0.3))
+    model.add(Dense(n_vocab, activation='softmax')) 
+    model.compile(loss='categorical_crossentropy', optimizer='adam') 
+    return model
+
+def train_network(model, network_input, network_output, epochs=50, batch_size=64):
+
+    print("\nНачинаем обучение нейросети. Это может занять какое-то время...")
+
+    model.fit(network_input, network_output, epochs=epochs, batch_size=batch_size)
+    print("Обучение завершено!")
+
+    model.save_weights('music_generator_weights.weights.h5')
+    print("Веса модели сохранены в 'music_generator_weights.weights.h5'")
+
+def generate_notes(model, network_input, int_to_note, n_vocab, num_notes_to_generate=300):
+
+
+    start_index = random.randint(0, len(network_input) - 1)
+
+    pattern = (network_input[start_index] * n_vocab).astype(int)
+
+    pattern = pattern.flatten()
+
+    prediction_output = []
+
+    print(f"\nГенерируем {num_notes_to_generate} новых нот....")
+    for i in range(num_notes_to_generate):
+
+        prediction_input = pattern.reshape(1, len(pattern), 1)
+        prediction_input = prediction_input / float(n_vocab)
+
+
+        prediction = model.predict(prediction_input, verbose=0)[0]
+
+
+        index = np.argmax(prediction)
+
+
+        result = int_to_note[index]
+        prediction_output.append(result)
+
+
+        pattern = np.append(pattern[1:], index)
+
+
+    print("Генерация завершена!")
+    return prediction_output
+
+def create_midi(prediction_output, output_filename='generated_music.mid'):
+
+    offset = 0 
+    output_notes = []
+
+
+    for pattern_str in prediction_output:
+        if '.' in pattern_str:
+
+            try:
+
+                notes_in_chord_midi = [int(n) for n in pattern_str.split('.')]
+
+                chord_notes = [note.Note(midi=midi_val) for midi_val in notes_in_chord_midi]
+                new_chord = chord.Chord(chord_notes)
+                new_chord.offset = offset
+                output_notes.append(new_chord)
+            except ValueError:
+                print(f"Не удалось разобрать аккорд '{pattern_str}'. Пропускаем.")
+        else:
+
+            try:
+
+                new_note = note.Note(pattern_str)
+            except music21.duration.DurationException:
+
+                try:
+                    new_note = note.Note(midi=int(pattern_str))
+                except ValueError:
+                    print(f"Не удалось разобрать ноту '{pattern_str}'. Пропускаем.")
+                    continue
+
+            new_note.offset = offset
+            new_note.storedInstrument = instrument.Piano() 
+            output_notes.append(new_note)
+
+
+        offset += 0.5
+
+
+    midi_stream = stream.Stream(output_notes)
+    midi_stream.write('mid', fp=output_filename)
+    print(f"Музыка сохранена в файл: {output_filename}")
+
+def main():
+    """
+    Основная функция для запуска ИИ-композитора.
+    """
+    zhanr = input('выберите жанр: \n 1. попса \n 2. электроника \n 3. рок \n')
+    if zhanr == '1':
+        zhanr = 'pop'
+    elif zhanr == '2':
+        zhanr = 'electronic'
+    elif zhanr == '3':
+        zhanr = 'rock'
+    else:
+        print('неправильный ввод')
+        return
+    midi_folder = zhanr
+
+    weights_file = 'music_generator_weights.weights.h5'
+
+    if not os.path.exists(midi_folder):
+        os.makedirs(midi_folder)
+        print(f"Создана папка '{midi_folder}'.")
+        return
+
+
+    print("\n---Сбор и подготовка музыкальных данных ---")
+    all_notes = []
+    midi_files_found = glob.glob(f"{midi_folder}/*.mid")
+
+    if not midi_files_found:
+        print(f"В папке '{midi_folder}' не найдено MIDI-файлов.  добавьте файлов для обучения.")
+        return
+
+    for file_path in midi_files_found:
+        print(f"Обработка файла: {os.path.basename(file_path)}")
+        try:
+
+            midi = converter.parse(file_path)
+
+            elements = midi.flatten().notes 
+
+            for element in elements:
+                if isinstance(element, note.Note):
+
+                    all_notes.append(str(element.pitch))
+                elif isinstance(element, chord.Chord):
+
+                    all_notes.append('.'.join(str(n.midi) for n in element.notes))
+        except Exception as e:
+            print(f"Ошибка при обработке файла {os.path.basename(file_path)}: {e}")
+            print("файл поврежден или содержит неподдерживаемые элементы.")
+            continue
+
+    if not all_notes:
+        print(f"В найденных MIDI-файлах не удалось извлечь ноты. Проверьте файлы ")
+        return
+
+
+    network_input, network_output, pitchnames, note_to_int, int_to_note, n_vocab = prepare_sequences(all_notes)
+
+
+    print("\nПостроение и обучение нейронки ---")
+    model = create_network(network_input, n_vocab)
+
+
+    if os.path.exists(weights_file):
+        print(f"ранее сохраненные веса модели ({weights_file}). Загружаеются...")
+        try:
+            model.load_weights(weights_file)
+            print("Веса модели загружены.")
+        except Exception as e:
+            print(f"Ошибка при загрузке весов модели: {e}. обучаем")
+            train_network(model, network_input, network_output)
+    else:
+        print("Ранее сохраненные веса модели не найдены. Обучаем...")
+        train_network(model, network_input, network_output)
+
+
+    print("\nГенерация музыки и сохранение в файлик")
+    generated_notes = generate_notes(model, network_input, int_to_note, n_vocab)
+    create_midi(generated_notes)
+
+    print("\nИИ-композитор завершил работу! ваша музыка в файле 'generated_music.mid'.")
+
+if __name__ == "__main__":
+    main()
+    
+# python ai_composer.py     <-- Запуск скрипта (в терминале)
+
